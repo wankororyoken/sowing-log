@@ -17,12 +17,13 @@ pnpm build
 - `main` に push すると GitHub Actions でビルドし、GitHub Pages（`/sowing-log/`）へ公開する
 - iPhone は Safari で公開URLを開き「ホーム画面に追加」→ 以降はホーム画面から起動（オフラインでも動作）
 - データはその端末の中だけに保存される（サーバーには送らない）。「その他 → バックアップ」で書き出し・読み込み
+  （データは JSON、写真は別の ZIP。以前の写真入り JSON も読み込める）
 - ビルド時の `BASE_PATH` で配信パスを切り替える（GitHub Pages: `/sowing-log/`、Vercel など: 未指定で `/`）
 
 ## 構成
 
 - Vite + React + TypeScript、React Router（Hash）
-- データ: IndexedDB（Dexie.js）に端末内保存。写真も圧縮して同じ DB に保存
+- データ: IndexedDB（Dexie.js）に端末内保存。写真も圧縮（長辺 1600px・JPEG 品質 0.7）して同じ DB に保存
 - 全テーブルに `farmId / createdBy / updatedBy / createdAt / updatedAt / deletedAt` を持たせ、
   将来のクラウド同期・複数人共有にそのまま移行できるようにしている（削除は論理削除）
 - 初期マスタ（AP-1・スプロケット組合せ・点播間隔目安表・経過の種類）は農場IDから決まる固定IDで登録し、
