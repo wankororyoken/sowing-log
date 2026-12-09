@@ -1,7 +1,8 @@
 import { db } from '../db/db'
 import { updateSession } from '../db/init'
 import { getSession, listAlive } from '../db/repo'
-import type { BaseEntity } from '../db/types'
+import type { BaseEntity, Photo } from '../db/types'
+import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import { normalizeName, remapForFarm, rollKey, type LocalNames, type Row, type Tables } from './merge'
 
 // 同期対象のテーブル（local は端末ごとの設定なので含めない）
@@ -22,51 +23,86 @@ const TABLES = [
 ] as const
 type TableName = (typeof TABLES)[number]
 
-interface BackupFile {
+// kind: data = 写真を除いたデータ（JSON）、photos = 写真だけ（ZIP）、未指定 = 以前の形式（写真も JSON に含む）
+export interface BackupFile {
   app: 'sowing-log'
   format: 1
+  kind?: 'data' | 'photos'
   exportedAt: string
   farmId: string
   exportedBy?: string // 書き出した端末の記録者名
   tables: Partial<Record<TableName, Record<string, unknown>[]>>
 }
 
-async function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const r = new FileReader()
-    r.onload = () => resolve(r.result as string)
-    r.onerror = () => reject(r.error)
-    r.readAsDataURL(blob)
-  })
-}
+const PHOTO_MANIFEST = 'photos.json'
 
 async function dataUrlToBlob(url: string): Promise<Blob> {
   return (await fetch(url)).blob()
 }
 
+function stamp(d = new Date()) {
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`
+}
+
+function header(kind: BackupFile['kind']): Omit<BackupFile, 'tables'> {
+  return { app: 'sowing-log', format: 1, kind, exportedAt: new Date().toISOString(), farmId: getSession().farmId, exportedBy: getSession().userName }
+}
+
+// 削除されていない種袋・ロール・播種記録・経過から使われている写真の ID。
+// 外した写真や撮り直す前の写真は端末には残っているが、バックアップには含めない。
+async function referencedPhotoIds(): Promise<Set<string>> {
+  const ids = new Set<string>()
+  const add = (v: unknown) => {
+    if (typeof v === 'string' && v) ids.add(v)
+  }
+  for (const s of await aliveRows('seeds')) [s.photoFrontId, s.photoBackId].forEach(add)
+  for (const r of await aliveRows('rolls')) add(r.photoId)
+  for (const t of ['sowingRecords', 'progressEvents'] as const) {
+    for (const r of await aliveRows(t)) (r.photoIds as string[] | undefined)?.forEach(add)
+  }
+  return ids
+}
+
+async function photosToBackUp(): Promise<Photo[]> {
+  const ids = await referencedPhotoIds()
+  return (await listAlive(db.photos)).filter((p) => ids.has(p.id) && p.blob)
+}
+
+// 前回の写真の書き出しより後に追加・変更された写真の枚数（書き出しを促す表示用）
+export async function countPhotosSince(since: string | undefined): Promise<number> {
+  const photos = await photosToBackUp()
+  return since ? photos.filter((p) => p.updatedAt > since).length : photos.length
+}
+
+// 写真を除いたデータ。写真は別ファイル（exportPhotos）にして、毎回のバックアップを軽くする。
 export async function exportBackup(): Promise<File> {
   const farmId = getSession().farmId
   const tables: BackupFile['tables'] = {}
   for (const name of TABLES) {
-    const rows = (await db.table(name).where('farmId').equals(farmId).toArray()) as Record<string, unknown>[]
-    if (name === 'photos') {
-      tables[name] = await Promise.all(rows.map(async (p) => ({ ...p, blob: await blobToDataUrl(p.blob as Blob) })))
-    } else {
-      tables[name] = rows
-    }
+    if (name === 'photos') continue
+    tables[name] = (await db.table(name).where('farmId').equals(farmId).toArray()) as Record<string, unknown>[]
   }
-  const body: BackupFile = {
-    app: 'sowing-log',
-    format: 1,
-    exportedAt: new Date().toISOString(),
-    farmId,
-    exportedBy: getSession().userName,
-    tables,
+  const body: BackupFile = { ...header('data'), tables }
+  return new File([JSON.stringify(body)], `sowing-log-${stamp()}.json`, { type: 'application/json' })
+}
+
+// 写真だけを ZIP に書き出す（photos.json に写真の情報、photos/ に JPEG そのもの）。
+// JSON に Base64 で埋め込むより約3割小さく、ZIP を開けば写真を直接見られる。
+export async function exportPhotos(): Promise<File> {
+  const photos = await photosToBackUp()
+  const files: Record<string, [Uint8Array, { level: 0 }]> = {}
+  const rows: Record<string, unknown>[] = []
+  for (const p of photos) {
+    const { blob, ...meta } = p
+    const path = `photos/${p.id}.${blob.type === 'image/png' ? 'png' : 'jpg'}`
+    files[path] = [new Uint8Array(await blob.arrayBuffer()), { level: 0 }] // JPEG はこれ以上縮まないので無圧縮で格納
+    rows.push({ ...meta, blob: path })
   }
-  const d = new Date()
-  const p = (n: number) => String(n).padStart(2, '0')
-  const name = `sowing-log-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}.json`
-  return new File([JSON.stringify(body)], name, { type: 'application/json' })
+  const manifest: BackupFile = { ...header('photos'), tables: { photos: rows } }
+  files[PHOTO_MANIFEST] = [strToU8(JSON.stringify(manifest)), { level: 0 }]
+  const zip = zipSync(files)
+  return new File([zip as Uint8Array<ArrayBuffer>], `sowing-log-photos-${stamp()}.zip`, { type: 'application/zip' })
 }
 
 // iPhone では共有シートから「ファイルに保存」→ iCloud Drive を選べる。使えない環境ではダウンロード。
@@ -96,10 +132,34 @@ export interface ImportResult {
   mode: 'same' | 'merge' | 'restore'
 }
 
-export async function readBackup(file: File): Promise<BackupFile> {
-  const json = JSON.parse(await file.text()) as BackupFile
-  if (json.app !== 'sowing-log' || json.format !== 1) throw new Error('播種記録のバックアップファイルではありません')
+const NOT_BACKUP = '播種記録のバックアップファイルではありません'
+
+function checkHeader(json: BackupFile) {
+  if (json?.app !== 'sowing-log' || json.format !== 1) throw new Error(NOT_BACKUP)
   return json
+}
+
+export async function readBackup(file: Blob): Promise<BackupFile> {
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) return checkHeader(JSON.parse(strFromU8(bytes)) as BackupFile) // "PK" で始まらなければ JSON
+  let entries: Record<string, Uint8Array>
+  try {
+    entries = unzipSync(bytes)
+  } catch {
+    throw new Error(NOT_BACKUP)
+  }
+  if (!entries[PHOTO_MANIFEST]) throw new Error(NOT_BACKUP)
+  const manifest = checkHeader(JSON.parse(strFromU8(entries[PHOTO_MANIFEST])) as BackupFile)
+  const photos = (manifest.tables.photos ?? []).flatMap((p) => {
+    const data = entries[p.blob as string]
+    return data ? [{ ...p, blob: new Blob([data as Uint8Array<ArrayBuffer>], { type: (p.mime as string) || 'image/jpeg' }) }] : []
+  })
+  return { ...manifest, tables: { photos } }
+}
+
+// 複数ファイルを選んだときは、データ → 写真の順に取り込む（農場の切り替えをデータ側で先に済ませるため）
+export function sortBackups(list: BackupFile[]): BackupFile[] {
+  return [...list].sort((a, b) => Number(a.kind === 'photos') - Number(b.kind === 'photos'))
 }
 
 // 取り込み前の確認用（削除済みを除いた件数）
@@ -149,7 +209,9 @@ export async function importBackup(backup: BackupFile): Promise<ImportResult> {
   }
 
   // IndexedDB のトランザクション中に fetch などを待つと自動コミットされてしまうため、写真の復元は先に済ませる
-  const photos = await Promise.all((tables.photos ?? []).map(async (p) => ({ ...p, blob: await dataUrlToBlob(p.blob as string) })))
+  const photos = await Promise.all(
+    (tables.photos ?? []).map(async (p) => ({ ...p, blob: typeof p.blob === 'string' ? await dataUrlToBlob(p.blob) : p.blob })),
+  )
   const rowsOf = (name: TableName): Row[] => (name === 'photos' ? photos : (tables[name] ?? []))
   await db.transaction('rw', TABLES.map((t) => db.table(t)), async () => {
     for (const name of TABLES) {

@@ -4,9 +4,14 @@ export interface CompressedImage {
   height: number
 }
 
+// 写真の保存設定。
+// 種袋裏面の小さな字（1.5mm 程度）は長辺 1280px だとつぶれて読みにくくなるため、解像度は 1600px のまま、
+// JPEG 品質を 0.82 → 0.7 に下げて容量を約4割減らす（文字の読みやすさはほぼ変わらない）。
+export const PHOTO_MAX_EDGE = 1600
+export const PHOTO_QUALITY = 0.7
+
 // 写真を長辺 maxEdge px の JPEG に縮小する。
-// 種袋裏面の細かい字が読めるよう、既定は 1600px・品質 0.82。
-export async function compressImage(file: Blob, maxEdge = 1600, quality = 0.82): Promise<CompressedImage> {
+export async function compressImage(file: Blob, maxEdge = PHOTO_MAX_EDGE, quality = PHOTO_QUALITY): Promise<CompressedImage> {
   const bitmap = await loadBitmap(file)
   const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height))
   const width = Math.round(bitmap.width * scale)
